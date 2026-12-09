@@ -73,7 +73,7 @@ Command line, without a window:
 
 ---
 
-## The four tabs
+## The five tabs
 
 ### ① Training and hyperparameter search
 
@@ -156,6 +156,65 @@ test data**, producing a validation report:
 
 Reports are written to `reports/batch_<timestamp>/`.
 
+### ⑤ Edge deployment
+
+Shrink a trained model for an **ESP32, Arm Cortex-M (STM32, nRF52), Arduino Uno (AVR),
+Raspberry Pi, phone or PC**. Pick a model from the library and a target device; the run
+builds smaller variants and measures what each one costs in accuracy:
+
+- **direct compression**, where the model's form allows it: linear models exactly,
+  Linear/BatchNorm/ReLU networks folded into dense layers, random/extra-trees forests tree
+  by tree (and as 10- and 30-tree forests);
+- **distillation** into small students (linear, MLP 8 / 16-8 / 32-16, decision tree,
+  30 boosted trees) trained on the original model's answers;
+- **magnitude pruning** of networks (50 / 75 / 90 % of weights), with fine-tuning;
+- **quantization** to float16 weights or integers (int8 networks, int16 trees).
+
+Every variant is rebuilt inside each fold of a repeated cross-validation from an original
+model refitted on that fold, and the per-fold differences in NMAE are tested for
+**non-inferiority** (corrected paired t-test, Holm-adjusted; margin 5 % of the original's
+NMAE by default). The recommendation is the smallest variant that fits the device's flash
+and RAM budget and is non-inferior; the benchmark computes exactly the arithmetic of the
+exported code, so the measured accuracy is the deployed accuracy.
+
+Each run writes `runs/edge_<device>_<timestamp>/`: `edge_report.pdf` / `.md`, the variant
+table and per-fold scores, the recommended model as a library bundle, and
+`export_<device>/` with the device's formats — a header-only C99 model with a self-test
+(`c/`), an Arduino sketch, a numpy-only Python runtime, and JSON weights. Select any other
+row and "Export the selected variant" to export it, for any device.
+
+---
+
+## For AI agents: command line and MCP server
+
+`cli.py` (or `cli.bat`) runs everything the window does, without a window, and prints one
+JSON document per command:
+
+```bat
+cli.bat inspect my_data/table.xlsx
+cli.bat benchmark my_data/table.xlsx --inputs A,B,C --outputs Y --group Date --background
+cli.bat jobs status <job_id>
+cli.bat summary runs/run_<timestamp>
+cli.bat predict <model> --file new_rows.csv --out predictions.csv
+cli.bat edge run <model> --device esp32
+```
+
+`cli.bat --help` and `cli.bat <command> --help` list every option. Long runs started with
+`--background` become jobs under `runs/_agent_jobs/` that can be polled and cancelled.
+
+`mcp_server.py` is a Model Context Protocol server (stdio) with the same operations as
+tools. `.mcp.json` registers it for Claude Code in this folder; for other clients use
+absolute paths:
+
+```json
+{"mcpServers": {"regression-models": {
+  "command": "C:/path/to/regression_models/.venv/Scripts/python.exe",
+  "args": ["C:/path/to/regression_models/mcp_server.py"]}}}
+```
+
+The skill `.claude/skills/regression-models/SKILL.md` teaches an agent the workflow and how
+to read the results.
+
 ---
 
 ## Model formats
@@ -207,10 +266,13 @@ locales/                language catalogues (zh_TW.py)
 project_paths.py        single source of truth for every folder location
 regression_core.py      shared core: data loading, Experiment generation, architectures
 legacy_architectures.py v2.2 architecture definitions, for reloading old models
-regression_v4/          training and evaluation engine
-app/                    merged UI, model library, inference and batch validation
+regression_v4/          training and evaluation engine (edge_*.py: edge deployment)
+app/                    merged UI, model library, inference, batch validation, edge tab
+agent/                  headless API, CLI, background jobs and MCP server for AI agents
+cli.py / cli.bat        command-line entry point
+mcp_server.py           MCP server entry point
 models/                 the model library (legacy_v2/ holds two sample models)
-runs/                   Benchmark Run outputs
+runs/                   Benchmark Run, Auto Digging and edge deployment outputs
 reports/                batch inference reports
 docs/                   design notes and third-party notices
 ```

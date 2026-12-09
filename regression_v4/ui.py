@@ -106,6 +106,7 @@ from .auto_digging import (
 from .data_audit import audit_columns
 from .explain import ConfigurationSpec, ExplanationConfig, explain_configuration
 from .ranking import build_task_rankings
+from .data_prep import dataset_source_metadata, prepare_experiment_data, prepare_external_experiment_data
 from .reporting import MasterReportBuilder, ReportArtifacts, build_no_evidence_report
 from .splitting import DatasetIdentity
 
@@ -549,66 +550,6 @@ class FeatureStructureDelegate(QStyledItemDelegate):
         model.setData(index, editor.currentData(), Qt.ItemDataRole.EditRole)
 
 
-def prepare_experiment_data(
-    bundle: DatasetBundle,
-    spec: Any,
-    observation_ref: ColumnRef | None,
-    group_ref: ColumnRef | None,
-) -> tuple[np.ndarray, np.ndarray, DatasetIdentity, int]:
-    refs = spec.input_columns + spec.output_columns
-    frame = bundle.build_numeric_frame(refs)
-    valid = frame.notna().all(axis=1)
-    clean = frame.loc[valid]
-    n_inputs = len(spec.input_columns)
-    X = clean.iloc[:, :n_inputs].to_numpy(dtype=float, copy=True)
-    y = clean.iloc[:, n_inputs:].to_numpy(dtype=float, copy=True)
-    if observation_ref is None:
-        observation_ids = np.asarray([f"row::{index}" for index in clean.index], dtype=object)
-    else:
-        observation_series = bundle.get_series(observation_ref).reindex(clean.index)
-        if observation_series.isna().any():
-            raise ValueError(f"Observation ID {observation_ref.canonical_name} contains missing values")
-        observation_ids = observation_series.astype(str).to_numpy(dtype=object)
-    group_ids = None
-    if group_ref is not None:
-        group_series = bundle.get_series(group_ref).reindex(clean.index)
-        if group_series.isna().any():
-            raise ValueError(f"Group ID {group_ref.canonical_name} contains missing values")
-        group_ids = group_series.astype(str).to_numpy(dtype=object)
-    return X, y, DatasetIdentity(observation_ids, group_ids), int((~valid).sum())
-
-
-def prepare_external_experiment_data(
-    bundle: DatasetBundle,
-    spec: Any,
-    column_mapping: Mapping[str, ColumnRef],
-    observation_ref: ColumnRef | None = None,
-) -> tuple[np.ndarray, np.ndarray, DatasetIdentity, int]:
-    """Build an external X/y matrix from an explicit development-to-external mapping."""
-
-    development_refs = tuple(spec.input_columns) + tuple(spec.output_columns)
-    missing = [ref.canonical_name for ref in development_refs if ref.canonical_name not in column_mapping]
-    if missing:
-        raise ValueError("External mapping is incomplete: " + ", ".join(missing))
-    mapped_refs = tuple(column_mapping[ref.canonical_name] for ref in development_refs)
-    frame = bundle.build_numeric_frame(mapped_refs)
-    valid = frame.notna().all(axis=1)
-    clean = frame.loc[valid]
-    n_inputs = len(spec.input_columns)
-    X = clean.iloc[:, :n_inputs].to_numpy(dtype=float, copy=True)
-    y = clean.iloc[:, n_inputs:].to_numpy(dtype=float, copy=True)
-    if observation_ref is None:
-        observation_ids = np.asarray([f"external-row::{index}" for index in clean.index], dtype=object)
-    else:
-        observation_series = bundle.get_series(observation_ref).reindex(clean.index)
-        if observation_series.isna().any():
-            raise ValueError(
-                f"External Observation ID {observation_ref.canonical_name} contains missing values"
-            )
-        observation_ids = observation_series.astype(str).to_numpy(dtype=object)
-    return X, y, DatasetIdentity(observation_ids), int((~valid).sum())
-
-
 def experiment_audit_rows(jobs: Sequence[tuple[Any, ExperimentRecord]]) -> list[dict[str, object]]:
     return [
         {
@@ -708,6 +649,9 @@ class BenchmarkWorker(QThread):
     def _experiment_audit_rows(self) -> list[dict[str, object]]:
         return experiment_audit_rows(self.jobs)
 
+    def _source_metadata(self) -> dict[str, object]:
+        return dataset_source_metadata(self.bundle, self.observation_ref, self.group_ref, self.run_label)
+
     def run(self) -> None:
         try:
             if self.config.strategy == EvaluationStrategy.EXTERNAL_VALIDATION and self.external_bundle is None:
@@ -791,7 +735,7 @@ class BenchmarkWorker(QThread):
                                 bundle_metadata(
                                     bundle,
                                     evidence_stage="final_fit_only",
-                                    extra={"run_label": self.run_label},
+                                    extra=self._source_metadata(),
                                 )
                                 for bundle in bundles
                             ],
@@ -1175,7 +1119,7 @@ class BenchmarkWorker(QThread):
                                     rank=rank,
                                     evidence_stage="external_validation",
                                     metrics=result.metrics,
-                                    extra={"run_label": self.run_label},
+                                    extra=self._source_metadata(),
                                 )
                                 for bundle, result, rank in zip(
                                     external_bundles,
@@ -1263,7 +1207,7 @@ class BenchmarkWorker(QThread):
                                         rank=winner_rank,
                                         evidence_stage=evidence_stage,
                                         metrics=winner_metrics,
-                                        extra={"run_label": self.run_label},
+                                        extra=self._source_metadata(),
                                     )
                                     for bundle in bundles
                                 ],
@@ -1423,6 +1367,9 @@ class AutoDiggingWorker(QThread):
     def _experiment_audit_rows(self) -> list[dict[str, object]]:
         return experiment_audit_rows(self.jobs)
 
+    def _source_metadata(self) -> dict[str, object]:
+        return dataset_source_metadata(self.bundle, self.observation_ref, self.group_ref, self.run_label)
+
     def _progress(self, current: int, total: int, label: str) -> None:
         self.progress_changed.emit(int(current), int(max(total, current, 1)), label)
 
@@ -1559,7 +1506,7 @@ class AutoDiggingWorker(QThread):
                                 evidence_stage="auto_digging",
                                 metrics=recommendation.metrics,
                                 extra={
-                                    "run_label": self.run_label,
+                                    **self._source_metadata(),
                                     "auto_digging_budget": outcome.plan.budget,
                                     "auto_digging_evidence": recommendation.stage,
                                     "configuration": recommendation.description,

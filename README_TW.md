@@ -68,7 +68,7 @@ start.bat
 
 ---
 
-## 四個分頁
+## 五個分頁
 
 ### ① 訓練與超參數試探
 
@@ -143,6 +143,58 @@ R² ≤ 0 代表該模型沒有勝過「一律預測平均值」，沒有部署�
 
 報告寫在 `reports/batch_<時間戳>/`。
 
+### ⑤ 邊緣部署
+
+把訓練好的模型縮小，部署到 **ESP32、Arm Cortex-M（STM32、nRF52）、Arduino Uno（AVR）、
+Raspberry Pi、手機或 PC**。從模型庫選一個模型並選擇目標裝置，程式會建立多個較小的變體，
+並量測每個變體損失了多少準確度：
+
+- **直接壓縮**（模型形式允許時）：線性模型精確轉換、Linear/BatchNorm/ReLU 網路摺疊成全連接層、
+  隨機森林／極端隨機樹逐棵匯出（也會嘗試 10 棵與 30 棵的小森林）；
+- **知識蒸餾**：以原始模型的輸出訓練小型學生模型（線性、MLP 8 / 16-8 / 32-16、決策樹、
+  30 棵梯度提升樹）；
+- **幅值剪枝**：移除神經網路 50 / 75 / 90 % 的權重後再微調；
+- **量化**：float16 權重，或整數（int8 網路、int16 樹）。
+
+每個變體都在重複交叉驗證的各分折內，由在該分折重新訓練的原始模型重新建立；各分折 NMAE 的差異以
+**非劣性檢定**（校正配對 t 檢定、Holm 調整；預設界限為原始 NMAE 的 5 %）判斷。推薦的是符合裝置
+Flash 與 RAM 預算、且非劣的最小變體。基準測試計算的正是匯出程式碼的運算方式，因此量到的準確度
+就是部署後的準確度。
+
+每次執行寫入 `runs/edge_<裝置>_<時間戳>/`：`edge_report.pdf` / `.md`、變體總表與各分折分數、
+以模型庫套件儲存的推薦模型，以及 `export_<裝置>/`，內含該裝置適用的格式——附自我測試的
+header-only C99 模型（`c/`）、Arduino sketch、只需 numpy 的 Python 執行環境與 JSON 權重。
+在結果表選取其他列並按「匯出選取的變體」，即可針對任一裝置匯出。
+
+---
+
+## 給 AI 代理：命令列與 MCP 伺服器
+
+`cli.py`（或 `cli.bat`）不開視窗就能執行視窗裡的所有功能，每個指令輸出一份 JSON：
+
+```bat
+cli.bat inspect my_data/table.xlsx
+cli.bat benchmark my_data/table.xlsx --inputs A,B,C --outputs Y --group Date --background
+cli.bat jobs status <job_id>
+cli.bat summary runs/run_<時間戳>
+cli.bat predict <model> --file new_rows.csv --out predictions.csv
+cli.bat edge run <model> --device esp32
+```
+
+`cli.bat --help` 與 `cli.bat <指令> --help` 列出所有選項。加上 `--background` 的長時間執行會成為
+`runs/_agent_jobs/` 下的工作，可查詢進度或取消。
+
+`mcp_server.py` 是 Model Context Protocol 伺服器（stdio），以工具形式提供相同功能。
+`.mcp.json` 已在本資料夾為 Claude Code 註冊它；其他用戶端請使用絕對路徑：
+
+```json
+{"mcpServers": {"regression-models": {
+  "command": "C:/path/to/regression_models/.venv/Scripts/python.exe",
+  "args": ["C:/path/to/regression_models/mcp_server.py"]}}}
+```
+
+技能文件 `.claude/skills/regression-models/SKILL.md` 讓 AI 代理快速了解操作流程與如何解讀結果。
+
 ---
 
 ## 支援的模型格式
@@ -193,10 +245,13 @@ locales/                語言檔（zh_TW.py）
 project_paths.py        所有資料夾位置的單一來源
 regression_core.py      共用核心：資料載入、Experiment 產生、架構定義
 legacy_architectures.py v2.2 架構定義（重建舊模型用）
-regression_v4/          訓練與評估引擎
-app/                    整合 UI、模型庫、推論與批次驗證
+regression_v4/          訓練與評估引擎（edge_*.py：邊緣部署）
+app/                    整合 UI、模型庫、推論、批次驗證與邊緣部署分頁
+agent/                  給 AI 代理的無視窗 API、命令列、背景工作與 MCP 伺服器
+cli.py / cli.bat        命令列入口
+mcp_server.py           MCP 伺服器入口
 models/                 模型庫（legacy_v2/ 為隨附的兩個示範模型）
-runs/                   Benchmark Run 輸出
+runs/                   Benchmark Run、Auto Digging 與邊緣部署輸出
 reports/                批次推論報告
 docs/                   設計說明與第三方套件聲明
 ```
