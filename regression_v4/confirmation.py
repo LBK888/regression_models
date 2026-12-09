@@ -555,10 +555,14 @@ def confirm_finalist(
         all_prediction = np.concatenate([fold.y_pred for fold in evidence])
         fold_nmae = np.asarray([fold.nmae for fold in evidence], dtype=float)
         mean = float(np.mean(fold_nmae))
+        # Outer folds share training rows, so the naive standard error is too
+        # small; use the Nadeau & Bengio (2003) corrected variance.
+        test_train_ratio = float(
+            np.mean([len(split.test) / max(len(split.train), 1) for _r, _f, split in outer_plan])
+        )
         half_width = (
             float(student_t.ppf(0.975, df=len(fold_nmae) - 1))
-            * float(np.std(fold_nmae, ddof=1))
-            / np.sqrt(len(fold_nmae))
+            * float(np.sqrt((1.0 / len(fold_nmae) + test_train_ratio) * np.var(fold_nmae, ddof=1)))
             if len(fold_nmae) > 1
             else 0.0
         )

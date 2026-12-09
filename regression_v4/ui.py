@@ -76,6 +76,7 @@ from .domain import (
 from .evaluation import (
     EvaluationResult,
     MODEL_KEEP_LIMIT,
+    augmentation_methods_from_id,
     augmentation_incompatibility_reason,
     bundle_metadata,
     evaluate_external_model,
@@ -94,7 +95,17 @@ from .models import (
     model_incompatibility_reason,
     model_registry,
 )
+from .auto_digging import (
+    AutoDigger,
+    Cancelled,
+    DataProfile,
+    DiggingPlan,
+    PreparedExperiment,
+    plan_auto_digging,
+)
 from .data_audit import audit_columns
+from .explain import ConfigurationSpec, ExplanationConfig, explain_configuration
+from .ranking import build_task_rankings
 from .reporting import MasterReportBuilder, ReportArtifacts, build_no_evidence_report
 from .splitting import DatasetIdentity
 
@@ -598,12 +609,22 @@ def prepare_external_experiment_data(
     return X, y, DatasetIdentity(observation_ids), int((~valid).sum())
 
 
-def augmentation_methods_from_id(augmentation_id: str) -> tuple[str, ...]:
-    if augmentation_id == "original":
-        return ()
-    if augmentation_id.startswith("combined:"):
-        return tuple(item for item in augmentation_id.removeprefix("combined:").split("+") if item)
-    return (augmentation_id,)
+def experiment_audit_rows(jobs: Sequence[tuple[Any, ExperimentRecord]]) -> list[dict[str, object]]:
+    return [
+        {
+            "experiment_id": spec.experiment_id,
+            "experiment_key": record.stable_key,
+            "selected": record.selected,
+            "target_task": record.target_task.key,
+            "inputs": " | ".join(record.input_columns),
+            "outputs": " | ".join(record.output_columns),
+            "valid_rows": record.valid_rows,
+            "feature_structure": record.feature_structure.value,
+            "structure_confirmed": record.structure_confirmed,
+            "feature_groups": " | ".join(record.feature_groups),
+        }
+        for spec, record in jobs
+    ]
 
 
 class BenchmarkWorker(QThread):
@@ -685,21 +706,7 @@ class BenchmarkWorker(QThread):
             self.failure_rows.append(row)
 
     def _experiment_audit_rows(self) -> list[dict[str, object]]:
-        return [
-            {
-                "experiment_id": spec.experiment_id,
-                "experiment_key": record.stable_key,
-                "selected": record.selected,
-                "target_task": record.target_task.key,
-                "inputs": " | ".join(record.input_columns),
-                "outputs": " | ".join(record.output_columns),
-                "valid_rows": record.valid_rows,
-                "feature_structure": record.feature_structure.value,
-                "structure_confirmed": record.structure_confirmed,
-                "feature_groups": " | ".join(record.feature_groups),
-            }
-            for spec, record in self.jobs
-        ]
+        return experiment_audit_rows(self.jobs)
 
     def run(self) -> None:
         try:
@@ -1037,9 +1044,15 @@ class BenchmarkWorker(QThread):
             if confirmation_results:
                 winners = []
                 for task_key in sorted({result.target_task_key for result in confirmation_results}):
+                    # The same ordering the report's final ranking uses, so the
+                    # saved "rank 1" bundle is the report's leader.
                     ranked = sorted(
                         (r for r in confirmation_results if r.target_task_key == task_key),
-                        key=lambda result: result.nmae,
+                        key=lambda result: (
+                            result.nmae,
+                            result.finalist.screening_rank,
+                            result.augmentation_id,
+                        ),
                     )
                     kept = 0
                     for rank, result in enumerate(ranked, start=1):
@@ -1260,6 +1273,12 @@ class BenchmarkWorker(QThread):
                     f"Saved {len(fitted_paths)} final model bundle(s) under models/ "
                     f"(top {keep_limit} per Target Task, Reported R² > 0 only)."
                 )
+            explanations = (
+                self._explain_leaders(all_results, confirmation_results, prepared_by_experiment)
+                if self.config.run_xai
+                else []
+            )
+            self.log_message.emit(tr("Writing the report (tables, figures and statistics)…"))
             artifacts = MasterReportBuilder(
                 all_results,
                 self.config,
@@ -1268,6 +1287,8 @@ class BenchmarkWorker(QThread):
                 self.bundle.audit_dataframe().to_dict(orient="records"),
                 self._experiment_audit_rows(),
                 self.failure_rows,
+                explanations=explanations,
+                datasets=prepared_by_experiment,
             ).build(self.output_folder)
             self.completed.emit(artifacts)
         except InterruptedError:
@@ -1276,6 +1297,282 @@ class BenchmarkWorker(QThread):
             import traceback
 
             self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
+
+    def _explain_leaders(
+        self,
+        all_results: Sequence[EvaluationResult],
+        confirmation_results: Sequence[ConfirmationResult],
+        prepared_by_experiment: Mapping[str, tuple[np.ndarray, np.ndarray, DatasetIdentity]],
+    ) -> list[Any]:
+        """Explain the final leader of every Target Task (the report's rank 1)."""
+
+        explanations: list[Any] = []
+        rankings = build_task_rankings(all_results, confirmation_results)
+        for task_key, ranking in rankings.items():
+            leader = next(
+                (candidate for candidate in ranking.final.ranked if candidate.model_id != "mean"),
+                None,
+            )
+            if leader is None:
+                continue
+            payload = leader.payload
+            if isinstance(payload, ConfirmationResult):
+                spec = ConfigurationSpec.from_result(
+                    payload.finalist.screening_result,
+                    self.config,
+                    augmentation_id=payload.augmentation_id,
+                    model_parameters=representative_parameters(payload),
+                )
+            else:
+                spec = ConfigurationSpec.from_result(payload, self.config)
+            prepared = prepared_by_experiment.get(spec.experiment.stable_key)
+            if prepared is None:
+                continue
+            X, y, identity = prepared
+            self.log_message.emit(f"XAI for {task_key}: {spec.description}")
+
+            def xai_progress(state: ProgressState, task: str = task_key) -> None:
+                if self.isInterruptionRequested():
+                    raise InterruptedError
+                self.progress_changed.emit(
+                    state.current, state.total, f"{task} | {state.stage_label}"
+                )
+
+            try:
+                explanation = explain_configuration(
+                    spec,
+                    X,
+                    y,
+                    identity,
+                    task_key=task_key,
+                    settings=ExplanationConfig(
+                        folds=self.config.screening_folds,
+                        run_drop_column=self.config.xai_drop_column,
+                        random_seed=self.config.random_seed,
+                    ),
+                    progress_callback=xai_progress,
+                    log=self.log_message.emit,
+                )
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                self._record_skip(spec.experiment, spec.model_id, reason, stage="xai")
+                self.log_message.emit(f"  XAI failed; the report omits it: {reason}")
+                continue
+            explanations.append(explanation)
+            for verdict in explanation.verdicts:
+                self.log_message.emit(f"  {verdict.label}: {verdict.verdict}")
+        return explanations
+
+
+AUTO_DIGGING_BUDGETS = ("quick", "standard", "thorough")
+
+
+def auto_digging_budget_help() -> dict[str, str]:
+    return {
+        "quick": tr(
+            "Quick: 1 repetition while screening, 2 on the final partitions, small search grids. "
+            "Good for a first look or a large dataset."
+        ),
+        "standard": tr(
+            "Standard: wider augmentation, patience, scaler/loss and hyperparameter grids; "
+            "3 repetitions on fresh final partitions. Recommended."
+        ),
+        "thorough": tr(
+            "Thorough: the widest grids, 5 final repetitions and a repeated nested Confirmation of the "
+            "finalists. Takes several times longer."
+        ),
+    }
+
+
+class AutoDiggingWorker(QThread):
+    """Plan and run a staged search, then save the winners and write the report."""
+
+    log_message = pyqtSignal(str)
+    progress_changed = pyqtSignal(int, int, str)
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal(str)
+
+    def __init__(
+        self,
+        bundle: DatasetBundle,
+        jobs: Sequence[tuple[Any, ExperimentRecord]],
+        observation_ref: ColumnRef | None,
+        group_ref: ColumnRef | None,
+        model_ids: Sequence[str],
+        config: EvaluationConfig,
+        output_folder: str,
+        *,
+        budget: str = "standard",
+        run_label: str = "",
+    ) -> None:
+        super().__init__()
+        self.bundle = bundle
+        self.jobs = tuple(jobs)
+        self.observation_ref = observation_ref
+        self.group_ref = group_ref
+        self.model_ids = tuple(model_ids)
+        self.config = config
+        self.output_folder = output_folder
+        self.budget = budget
+        self.run_label = run_label or Path(output_folder).name
+        self.failure_rows: list[dict[str, object]] = []
+
+    def _experiment_audit_rows(self) -> list[dict[str, object]]:
+        return experiment_audit_rows(self.jobs)
+
+    def _progress(self, current: int, total: int, label: str) -> None:
+        self.progress_changed.emit(int(current), int(max(total, current, 1)), label)
+
+    def run(self) -> None:
+        try:
+            prepared: list[PreparedExperiment] = []
+            for spec, record in self.jobs:
+                if self.isInterruptionRequested():
+                    raise Cancelled()
+                X, y, identity, dropped = prepare_experiment_data(
+                    self.bundle, spec, self.observation_ref, self.group_ref
+                )
+                prepared.append(PreparedExperiment(record, X, y, identity))
+                self.log_message.emit(
+                    f"[{spec.experiment_id}] {record.display_name}: rows={len(X)}, dropped={dropped}, "
+                    f"grouped={identity.is_grouped}"
+                )
+            if not prepared:
+                raise ValueError("Auto Digging needs at least one selected Experiment")
+            if self.observation_ref is None:
+                self.log_message.emit(
+                    tr("  Warning: no Observation ID was named; row position is used as the alignment fallback.")
+                )
+            datasets = {item.record.stable_key: (item.X, item.y, item.identity) for item in prepared}
+            profile = DataProfile.from_prepared(prepared)
+            plan = plan_auto_digging(
+                profile,
+                self.model_ids,
+                budget=self.budget,
+                run_xai=self.config.run_xai,
+                random_seed=self.config.random_seed,
+            )
+            digger = AutoDigger(
+                prepared,
+                plan,
+                self.config,
+                log=self.log_message.emit,
+                progress=self._progress,
+                should_stop=self.isInterruptionRequested,
+            )
+            outcome = digger.run()
+            if plan.run_nested_confirmation and outcome.choices:
+                self.log_message.emit("Nested Confirmation of the Auto Digging finalists")
+                digger.confirm(outcome)
+            if plan.run_xai and outcome.choices:
+                self.log_message.emit("Explaining the recommended configuration (XAI)")
+                digger.explain_and_prune(outcome)
+
+            if self.config.refit_on_all_data:
+                fitted_paths = self._save_models(digger, outcome)
+                self.log_message.emit(
+                    f"Saved {len(fitted_paths)} final model bundle(s) under models/ "
+                    f"(top {MODEL_KEEP_LIMIT} per Target Task, Reported R² > 0 only)."
+                )
+
+            confirmed = bool(outcome.confirmation_results)
+            report_config = replace(
+                digger.base_config,
+                screening_folds=plan.folds,
+                repetitions=plan.final_repeats,
+                run_confirmation=confirmed,
+                confirmation_folds=plan.folds,
+                confirmation_repeats=max(2, plan.final_repeats // 2),
+                confirmation_inner_folds=3,
+                confirmation_tuning_budget=max(2, plan.coarse_trials // 2),
+                finalists_per_task=max(1, plan.final_candidates + 1),
+                run_xai=plan.run_xai,
+                refit_on_all_data=self.config.refit_on_all_data,
+            )
+            self.log_message.emit(tr("Writing the report (tables, figures and statistics)…"))
+            artifacts = MasterReportBuilder(
+                outcome.final_results,
+                report_config,
+                outcome.confirmation_results,
+                (),
+                self.bundle.audit_dataframe().to_dict(orient="records"),
+                self._experiment_audit_rows(),
+                [*self.failure_rows, *outcome.failures],
+                explanations=outcome.explanations,
+                digging=outcome,
+                datasets=datasets,
+                title="Auto Digging Report",
+            ).build(self.output_folder)
+            self.completed.emit(artifacts)
+        except (Cancelled, InterruptedError):
+            self.cancelled.emit(tr("Run cancelled."))
+        except Exception as exc:
+            import traceback
+
+            self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
+
+    def _save_models(self, digger: AutoDigger, outcome: Any) -> list[Path]:
+        """Refit the top recommendations of each Target Task on every row."""
+
+        fitted_paths: list[Path] = []
+        for task_key, recommendations in outcome.recommendations.items():
+            kept = 0
+            for recommendation in recommendations:
+                if kept >= MODEL_KEEP_LIMIT:
+                    break
+                reported = recommendation.metrics.reported_r2
+                if not np.isfinite(reported) or reported <= 0.0:
+                    self.log_message.emit(
+                        f"Not saved ({task_key} rank {recommendation.rank}): {recommendation.description} — "
+                        f"Reported R²={reported:.4f} is not above 0"
+                    )
+                    continue
+                if self.isInterruptionRequested():
+                    raise Cancelled()
+                item = recommendation.choice.candidate.prepared
+                try:
+                    bundle = recommendation.spec.fit(item.X, item.y, self.config.random_seed)
+                except Exception as exc:
+                    reason = f"{type(exc).__name__}: {exc}"
+                    self.failure_rows.append(
+                        {"stage": "final_fit", "experiment_key": item.record.stable_key,
+                         "target_task": task_key, "model_id": recommendation.spec.model_id, "reason": reason}
+                    )
+                    self.log_message.emit(f"  Final fit failed for {recommendation.description}: {reason}")
+                    continue
+                kept += 1
+                self.log_message.emit(
+                    f"  Keeping rank {kept}/{MODEL_KEEP_LIMIT} of {task_key}: {recommendation.description} "
+                    f"(R²={reported:.4f}, MAPE={recommendation.metrics.mape_percent:.2f}%)"
+                )
+                fitted_paths.extend(
+                    save_fitted_models(
+                        [bundle],
+                        self.output_folder,
+                        [
+                            bundle_metadata(
+                                bundle,
+                                rank=kept,
+                                evidence_stage="auto_digging",
+                                metrics=recommendation.metrics,
+                                extra={
+                                    "run_label": self.run_label,
+                                    "auto_digging_budget": outcome.plan.budget,
+                                    "auto_digging_evidence": recommendation.stage,
+                                    "configuration": recommendation.description,
+                                },
+                            )
+                        ],
+                    )
+                )
+        if not fitted_paths:
+            self.log_message.emit(
+                "No model reached Reported R² > 0, so no deployable bundle was saved for any Target Task."
+            )
+        return fitted_paths
 
 
 class TrainingPage(QWidget):
@@ -1289,7 +1586,7 @@ class TrainingPage(QWidget):
         self.external_bundle: DatasetBundle | None = None
         self.legacy_specs: list[Any] = []
         self.catalog = ExperimentCatalog()
-        self.worker: BenchmarkWorker | None = None
+        self.worker: BenchmarkWorker | AutoDiggingWorker | None = None
         self.sheet_role_boxes: dict[str, QComboBox] = {}
         self.column_role_boxes: dict[tuple[str, str], QComboBox] = {}
         self.model_checks: dict[str, QCheckBox] = {}
@@ -1504,9 +1801,13 @@ class TrainingPage(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         content.setObjectName("settingsPage")
-        columns = QHBoxLayout(content)
-        columns.setContentsMargins(8, 4, 8, 8)
+        page = QVBoxLayout(content)
+        page.setContentsMargins(8, 4, 8, 8)
+        page.setSpacing(8)
+        page.addWidget(self._build_mode_box())
+        columns = QHBoxLayout()
         columns.setSpacing(10)
+        page.addLayout(columns, 1)
         left = QVBoxLayout()
         right = QVBoxLayout()
         left.setSpacing(8)
@@ -1516,10 +1817,13 @@ class TrainingPage(QWidget):
         scroll.setWidget(content)
 
         left.addWidget(self._build_evaluation_box())
-        left.addWidget(self._build_neural_box())
-        left.addWidget(self._build_preparation_box())
+        self.neural_box = self._build_neural_box()
+        left.addWidget(self.neural_box)
+        self.preparation_box = self._build_preparation_box()
+        left.addWidget(self.preparation_box)
         left.addStretch(1)
-        right.addWidget(self._build_models_box())
+        self.models_box = self._build_models_box()
+        right.addWidget(self.models_box)
         right.addWidget(self._build_augmentation_section())
         right.addWidget(self._build_output_box())
         self.run_estimate_label = self._hint()
@@ -1529,6 +1833,201 @@ class TrainingPage(QWidget):
         self._settings_ready = True
         self._refresh_settings_visibility()
         return scroll
+
+    def _build_mode_box(self) -> QWidget:
+        box = QGroupBox(tr("0 · How to choose the settings"))
+        layout = QVBoxLayout(box)
+        layout.setSpacing(4)
+        self.mode_group = QButtonGroup(self)
+        self.manual_mode_radio = QRadioButton(tr("Manual: I pick the models and settings"))
+        self.auto_mode_radio = QRadioButton(tr("Auto Digging: plan and run the search for me"))
+        self._tip(
+            self.manual_mode_radio,
+            tr("Every ticked combination of model, scaler, loss and augmentation is compared."),
+        )
+        self._tip(
+            self.auto_mode_radio,
+            tr(
+                "The program profiles the data, then searches in stages ordered by how much "
+                "each setting usually matters, narrowing the candidates after every stage."
+            ),
+        )
+        self.mode_group.addButton(self.manual_mode_radio, 0)
+        self.mode_group.addButton(self.auto_mode_radio, 1)
+        self.manual_mode_radio.setChecked(True)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        row.addWidget(self.manual_mode_radio)
+        row.addWidget(self.auto_mode_radio)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.mode_description_label = self._hint()
+        layout.addWidget(self.mode_description_label)
+
+        self.auto_panel = self._plain_container()
+        form = self._compact_form()
+        self.auto_panel.setLayout(form)
+        self.auto_budget_combo = QComboBox()
+        for key, title in (
+            ("quick", tr("Quick")),
+            ("standard", tr("Standard (recommended)")),
+            ("thorough", tr("Thorough")),
+        ):
+            self.auto_budget_combo.addItem(title, key)
+        self.auto_budget_combo.setCurrentIndex(1)
+        self._form_row(
+            form, tr("Search budget"), self.auto_budget_combo,
+            tr(
+                "How wide each stage's grid is and how many repetitions (new fold "
+                "partitions) each stage uses. Small data automatically gets extra repetitions."
+            ),
+        )
+        self.auto_budget_hint = self._hint()
+        form.addRow(self.auto_budget_hint)
+        self.auto_all_models_check = QCheckBox(tr("Consider every installed model (recommended)"))
+        self.auto_all_models_check.setChecked(True)
+        self._tip(
+            self.auto_all_models_check,
+            tr(
+                "Start from every installed model; models that do not suit the data size or "
+                "input structure are left out automatically. Untick to start only from the "
+                "models ticked in box 2."
+            ),
+        )
+        form.addRow(self.auto_all_models_check)
+        preview = QPushButton(tr("Preview the plan"))
+        preview.setObjectName("secondaryBtn")
+        preview.clicked.connect(self.preview_auto_digging_plan)
+        preview_row = self._plain_container()
+        preview_layout = QHBoxLayout(preview_row)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.addWidget(preview)
+        preview_layout.addStretch(1)
+        form.addRow(preview_row)
+        layout.addWidget(self.auto_panel)
+        self.auto_plan_box = QPlainTextEdit()
+        self.auto_plan_box.setReadOnly(True)
+        self.auto_plan_box.setMinimumHeight(120)
+        self.auto_plan_box.setMaximumHeight(240)
+        layout.addWidget(self.auto_plan_box)
+        self.auto_plan_fits: int | None = None
+
+        self.mode_group.idToggled.connect(
+            lambda _id, checked: checked and self._refresh_settings_visibility()
+        )
+        self.auto_budget_combo.currentIndexChanged.connect(self._auto_plan_changed)
+        self.auto_all_models_check.toggled.connect(self._auto_plan_changed)
+        return box
+
+    def _auto_mode(self) -> bool:
+        return bool(getattr(self, "auto_mode_radio", None) and self.auto_mode_radio.isChecked())
+
+    def _auto_plan_changed(self, *_args: object) -> None:
+        """A changed budget or model pool makes an old preview misleading."""
+
+        self.auto_plan_box.clear()
+        self.auto_plan_fits = None
+        self._refresh_settings_visibility()
+
+    def _auto_digging_models(self) -> list[str]:
+        if self.auto_all_models_check.isChecked():
+            return [capability.model_id for capability in model_registry() if capability.enabled]
+        return self._selected_model_ids()
+
+    def _collect_auto_config(self) -> EvaluationConfig:
+        """Auto Digging picks folds, epochs, patience, scalers, losses and
+        augmentation itself; only the seed, the refit and XAI choices carry over."""
+
+        return EvaluationConfig(
+            strategy=EvaluationStrategy.NESTED_CV,
+            random_seed=self.seed_spin.value(),
+            refit_on_all_data=self.refit_check.isChecked(),
+            selected_losses=("mse",),
+            run_xai=self.xai_check.isChecked(),
+            xai_drop_column=self.xai_drop_check.isChecked(),
+        )
+
+    def _selected_jobs(self) -> list[tuple[Any, ExperimentRecord]]:
+        if not self.legacy_specs:
+            self.generate_preview()
+        selected = {record.stable_key: record for record in self.catalog.selected_records}
+        jobs = []
+        for spec in self.legacy_specs:
+            record = ExperimentRecord.from_legacy(spec)
+            if record.stable_key in selected:
+                jobs.append((spec, selected[record.stable_key]))
+        return jobs
+
+    def preview_auto_digging_plan(self) -> None:
+        if self.bundle is None:
+            QMessageBox.warning(self, tr("No data loaded"), tr("Load the data and assign column roles first."))
+            return
+        jobs = self._selected_jobs()
+        models = self._auto_digging_models()
+        if not jobs or not models:
+            QMessageBox.warning(
+                self,
+                tr("Nothing to run"),
+                tr("Tick at least one data combination and one available model."),
+            )
+            return
+        try:
+            prepared = []
+            for spec, record in jobs:
+                X, y, identity, _dropped = prepare_experiment_data(
+                    self.bundle, spec, self.observation_ref, self.group_ref
+                )
+                prepared.append(PreparedExperiment(record, X, y, identity))
+            profile = DataProfile.from_prepared(prepared)
+            config = self._collect_auto_config()
+            plan = plan_auto_digging(
+                profile,
+                models,
+                budget=self.auto_budget_combo.currentData(),
+                run_xai=config.run_xai,
+                random_seed=config.random_seed,
+            )
+            fits = AutoDigger(prepared, plan, config, log=lambda _message: None).fits_planned
+        except Exception as exc:
+            QMessageBox.warning(self, tr("Incomplete settings"), str(exc))
+            return
+        self.auto_plan_fits = fits
+        self.auto_plan_box.setPlainText("\n".join(self._describe_plan(profile, plan, fits)))
+        self._refresh_settings_visibility()
+
+    @staticmethod
+    def _describe_plan(profile: DataProfile, plan: DiggingPlan, fits: int) -> list[str]:
+        names = {capability.model_id: capability.display_name for capability in model_registry()}
+        repeats = (
+            f"{plan.screen_repeats} / {plan.refine_repeats} / {plan.final_repeats}"
+        )
+        lines = [
+            *profile.describe(),
+            *plan.rationale,
+            "",
+            tr("Folds: {folds}; repetitions (screen / refine / final): {repeats}", folds=plan.folds, repeats=repeats),
+            tr("Stage 1 · architecture: {models}", models=", ".join(names.get(m, m) for m in plan.candidate_models)),
+            tr("Stage 2 · augmentation (best {keep}): original, {methods}",
+               keep=plan.keep_after_architecture, methods=", ".join(plan.augmentations)),
+            tr("Stage 3 · patience: {grid}", grid=", ".join(str(v) for v in plan.patience_grid)),
+            tr("Stage 4 · scaler: {scalers}; loss: {losses}",
+               scalers=", ".join(plan.scalers), losses=", ".join(plan.losses)),
+            tr("Stage 5 · hyperparameters: {coarse} coarse + {fine} fine trials (best {keep})",
+               coarse=plan.coarse_trials, fine=plan.fine_trials, keep=plan.keep_after_refinement),
+            tr("Stage 6 · final check of {count} finalist(s) on fresh fold partitions",
+               count=plan.final_candidates),
+        ]
+        if plan.run_nested_confirmation:
+            lines.append(tr("Then: repeated nested Confirmation of the finalists"))
+        if plan.run_xai:
+            lines.append(tr("Then: XAI of the winner and a re-test without the inputs it marks as removable"))
+        if plan.excluded_models:
+            lines.append(
+                tr("Left out: {items}",
+                   items="; ".join(f"{names.get(m, m)} ({reason})" for m, reason in plan.excluded_models))
+            )
+        lines.append(tr("About {fits:,} model fits in total.", fits=fits))
+        return lines
 
     def _build_evaluation_box(self) -> QWidget:
         box = QGroupBox(tr("1 · How to measure accuracy"))
@@ -1565,7 +2064,9 @@ class TrainingPage(QWidget):
             (EvaluationStrategy.EXTERNAL_VALIDATION, tr("Score on a separate data file")),
             (EvaluationStrategy.TRAIN_FINAL_ONLY, tr("Train only, no score")),
         )
-        radios = QGridLayout()
+        self.strategy_radio_panel = self._plain_container()
+        radios = QGridLayout(self.strategy_radio_panel)
+        radios.setContentsMargins(0, 0, 0, 0)
         radios.setHorizontalSpacing(16)
         radios.setVerticalSpacing(2)
         for index, (strategy, title) in enumerate(titles):
@@ -1575,7 +2076,7 @@ class TrainingPage(QWidget):
             self.strategy_buttons[strategy] = button
             radios.addWidget(button, index // 2, index % 2)
         self.strategy_buttons[EvaluationStrategy.NESTED_CV].setChecked(True)
-        layout.addLayout(radios)
+        layout.addWidget(self.strategy_radio_panel)
         self.strategy_description_label = self._hint()
         layout.addWidget(self.strategy_description_label)
 
@@ -1965,8 +2466,10 @@ class TrainingPage(QWidget):
         self._form_row(
             form, tr("Repeat each model"), self.repetitions_spin,
             tr(
-                "Trains every configuration again with a different random start and pools "
-                "the predictions. Reduces luck for random models; multiplies the run time."
+                "Repeats the whole cross-validation with a new random fold assignment and a "
+                "new random start. More repeats give more paired scores, so the report's "
+                "confidence intervals narrow and real differences become detectable. "
+                "Multiplies the run time."
             ),
         )
         return box
@@ -2112,6 +2615,30 @@ class TrainingPage(QWidget):
             form, tr("Run name"), self.run_name_edit,
             tr("Written into every kept model, and shown on the Model library tab."),
         )
+        self.xai_check = QCheckBox(tr("Explain the best model of each target (XAI)"))
+        self._tip(
+            self.xai_check,
+            tr(
+                "After the run, the report's rank-1 model of every target is explained: "
+                "permutation importance with confidence intervals, SHAP values, ALE and "
+                "partial-dependence curves, and a correlation map of the inputs. Each input "
+                "gets a verdict: keep, redundant (a correlated partner carries the same "
+                "information) or a candidate for removal."
+            ),
+        )
+        self.xai_check.toggled.connect(self._refresh_settings_visibility)
+        form.addRow(self.xai_check)
+        self.xai_drop_check = QCheckBox(tr("Also retrain without each input (drop-column test)"))
+        self.xai_drop_check.setChecked(True)
+        self._tip(
+            self.xai_drop_check,
+            tr(
+                "Retrains the model once per input with that input removed, on identical "
+                "folds. The most direct test of whether an input can be dropped; costs one "
+                "extra cross-validation per input (skipped above 30 inputs)."
+            ),
+        )
+        form.addRow(self.xai_drop_check)
         form.addRow(
             self._hint(
                 tr(
@@ -2199,20 +2726,53 @@ class TrainingPage(QWidget):
 
         if not getattr(self, "_settings_ready", False):
             return
-        strategy = self._current_strategy()
+        auto_mode = self._auto_mode()
+        strategy = EvaluationStrategy.NESTED_CV if auto_mode else self._current_strategy()
         cv = strategy in {EvaluationStrategy.NESTED_CV, EvaluationStrategy.EXTERNAL_VALIDATION}
         holdout = strategy == EvaluationStrategy.HOLDOUT
         final_only = strategy == EvaluationStrategy.TRAIN_FINAL_ONLY
+        manual = not auto_mode
+
+        # --- mode: Auto Digging decides everything except seed, refit and XAI
+        budget = self.auto_budget_combo.currentData()
+        self.mode_description_label.setText(
+            tr(
+                "Stages, in order of expected influence: 1 model architecture → 2 augmentation → "
+                "3 early-stopping patience → 4 scaler and loss → 5 hyperparameters (coarse, then "
+                "fine) → 6 final check on fresh fold partitions. A stage keeps a change only if it "
+                "lowers the error by at least 1 %; the report lists every trial."
+            )
+            if auto_mode
+            else tr("You choose the evaluation, models, training settings and augmentation below.")
+        )
+        self.auto_panel.setVisible(auto_mode)
+        self.auto_budget_hint.setText(auto_digging_budget_help().get(budget, ""))
+        self.auto_plan_box.setVisible(auto_mode and bool(self.auto_plan_box.toPlainText()))
+        self.strategy_radio_panel.setVisible(manual)
+        self.neural_box.setVisible(manual)
+        self.preparation_box.setVisible(manual)
+        self.augmentation_section.setVisible(manual)
+        self.models_box.setVisible(manual or not self.auto_all_models_check.isChecked())
+
         form = self.strategy_form
-        form.setRowVisible(self.folds_spin, cv)
+        form.setRowVisible(self.folds_spin, cv and manual)
         form.setRowVisible(self.test_spin, holdout)
         form.setRowVisible(self.chronological_check, holdout)
         form.setRowVisible(self.seed_spin, True)
         form.setRowVisible(self.refit_check, not final_only)
-        form.setRowVisible(self.run_confirmation_check, cv)
-        self.confirmation_panel.setVisible(cv and self.run_confirmation_check.isChecked())
-        self.external_panel.setVisible(strategy == EvaluationStrategy.EXTERNAL_VALIDATION)
-        self.strategy_description_label.setText(self.strategy_descriptions.get(strategy, ""))
+        form.setRowVisible(self.run_confirmation_check, cv and manual)
+        self.confirmation_panel.setVisible(cv and manual and self.run_confirmation_check.isChecked())
+        self.external_panel.setVisible(manual and strategy == EvaluationStrategy.EXTERNAL_VALIDATION)
+        self.strategy_description_label.setText(
+            tr(
+                "Auto Digging always uses cross-validation and chooses the number of folds and "
+                "repetitions from the number of rows or groups."
+            )
+            if auto_mode
+            else self.strategy_descriptions.get(strategy, "")
+        )
+        self.xai_check.setVisible(not final_only)
+        self.xai_drop_check.setVisible(not final_only and self.xai_check.isChecked())
 
         augmentation_on = self.augmentation_policy_combo.currentData() != "original_only"
         self.confirmation_form.setRowVisible(self.confirmation_aug_check, augmentation_on)
@@ -2272,6 +2832,27 @@ class TrainingPage(QWidget):
         if not getattr(self, "_settings_ready", False):
             return
         records = self.catalog.selected_records
+        if self._auto_mode():
+            if not records:
+                self.run_estimate_label.setText(
+                    tr("Generate the combinations on the Data tab to see how large this run is.")
+                )
+            elif self.auto_plan_fits:
+                self.run_estimate_label.setText(
+                    tr(
+                        "Auto Digging plan: about {fits:,} model fits for {combos} combination(s).",
+                        fits=self.auto_plan_fits,
+                        combos=len(records),
+                    )
+                )
+            else:
+                self.run_estimate_label.setText(
+                    tr(
+                        "Auto Digging sizes the search from the data. Press “Preview the plan” to see "
+                        "the stages and the approximate number of model fits."
+                    )
+                )
+            return
         models = self._selected_model_ids()
         if not records:
             self.run_estimate_label.setText(
@@ -2904,6 +3485,8 @@ class TrainingPage(QWidget):
             feature_mask_probability=self.feature_mask_probability_spin.value(),
             foma_alpha=self.foma_alpha_spin.value(),
             foma_k=self.foma_k_spin.value(),
+            run_xai=self.xai_check.isChecked() and strategy != EvaluationStrategy.TRAIN_FINAL_ONLY,
+            xai_drop_column=self.xai_drop_check.isChecked(),
         )
 
     def start_training(self) -> None:
@@ -2914,15 +3497,9 @@ class TrainingPage(QWidget):
                 tr("Load the data and assign column roles first."),
             )
             return
-        if not self.legacy_specs:
-            self.generate_preview()
-        selected = {record.stable_key: record for record in self.catalog.selected_records}
-        jobs = []
-        for spec in self.legacy_specs:
-            record = ExperimentRecord.from_legacy(spec)
-            if record.stable_key in selected:
-                jobs.append((spec, selected[record.stable_key]))
-        models = [model_id for model_id, check in self.model_checks.items() if check.isEnabled() and check.isChecked()]
+        jobs = self._selected_jobs()
+        auto_mode = self._auto_mode()
+        models = self._auto_digging_models() if auto_mode else self._selected_model_ids()
         if not jobs or not models:
             QMessageBox.warning(
                 self,
@@ -2931,7 +3508,7 @@ class TrainingPage(QWidget):
             )
             return
         try:
-            config = self.collect_config()
+            config = self._collect_auto_config() if auto_mode else self.collect_config()
         except Exception as exc:
             QMessageBox.warning(self, tr("Incomplete settings"), str(exc))
             return
@@ -2964,19 +3541,35 @@ class TrainingPage(QWidget):
         self.start_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.tabs.setCurrentIndex(2)
-        self.worker = BenchmarkWorker(
-            self.bundle,
-            jobs,
-            self.observation_ref,
-            self.group_ref,
-            models,
-            config,
-            output,
-            self.external_bundle,
-            external_mapping,
-            external_observation_ref,
-            run_label=self.run_name_edit.text().strip() or output_path.name,
-        )
+        run_label = self.run_name_edit.text().strip() or output_path.name
+        if auto_mode:
+            budget = self.auto_budget_combo.currentData()
+            self.on_worker_log(f"Auto Digging, budget={budget}, candidate models={len(models)}")
+            self.worker = AutoDiggingWorker(
+                self.bundle,
+                jobs,
+                self.observation_ref,
+                self.group_ref,
+                models,
+                config,
+                output,
+                budget=budget,
+                run_label=run_label,
+            )
+        else:
+            self.worker = BenchmarkWorker(
+                self.bundle,
+                jobs,
+                self.observation_ref,
+                self.group_ref,
+                models,
+                config,
+                output,
+                self.external_bundle,
+                external_mapping,
+                external_observation_ref,
+                run_label=run_label,
+            )
         self.worker.log_message.connect(self.on_worker_log)
         self.worker.progress_changed.connect(self.on_progress)
         self.worker.completed.connect(self.on_completed)

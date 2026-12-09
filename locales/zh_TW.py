@@ -1075,8 +1075,8 @@ MESSAGES = {
     "How inputs and targets are rescaled, learned from the training part of each fold only. Every ticked option is compared as its own configuration.":
         "輸入與目標的縮放方式，只從每一折的訓練部分學得。每個勾選的選項都會作為獨立設定比較。",
     "Repeat each model": "每個模型重複",
-    "Trains every configuration again with a different random start and pools the predictions. Reduces luck for random models; multiplies the run time.":
-        "以不同的隨機起點重新訓練每個設定並合併預測。可降低隨機模型的運氣成分，但執行時間會成倍增加。",
+    "Repeats the whole cross-validation with a new random fold assignment and a new random start. More repeats give more paired scores, so the report's confidence intervals narrow and real differences become detectable. Multiplies the run time.":
+        "以新的隨機分折與新的隨機起點重做整個交叉驗證。重複越多，成對的分數越多，報告中的信賴區間越窄，真正的差異才看得出來。執行時間會成倍增加。",
     "5 · Synthetic training rows (optional)": "5 · 合成訓練資料（資料擴增，選用）",
     "Mode": "模式",
     "Off — train on real rows only": "關閉——只用真實資料訓練",
@@ -1174,4 +1174,56 @@ MESSAGES = {
     "TabPFN weights ready": "TabPFN 權重已就緒",
     "Download": "下載",
     "Not now": "暫不下載",
+    # --- Auto Digging and XAI
+    '0 · How to choose the settings': '0 · 如何決定設定',
+    'Manual: I pick the models and settings': '手動：由我挑選模型與設定',
+    'Auto Digging: plan and run the search for me': 'Auto Digging：由程式規劃並執行搜尋',
+    'Every ticked combination of model, scaler, loss and augmentation is compared.':
+        '所有勾選的模型、縮放方式、損失函數與資料擴增組合都會互相比較。',
+    'The program profiles the data, then searches in stages ordered by how much each setting usually matters, narrowing the candidates after every stage.':
+        '程式先分析資料特性，再依各設定通常的影響大小分階段搜尋，每個階段結束後縮小候選範圍。',
+    'Stages, in order of expected influence: 1 model architecture → 2 augmentation → 3 early-stopping patience → 4 scaler and loss → 5 hyperparameters (coarse, then fine) → 6 final check on fresh fold partitions. A stage keeps a change only if it lowers the error by at least 1 %; the report lists every trial.':
+        '依預期影響排序的階段：1 模型架構 → 2 資料擴增 → 3 提早停止的耐心值 → 4 縮放方式與損失函數 → 5 超參數（先粗後細）→ 6 在全新分折上做最後確認。每個階段只有在誤差至少降低 1 % 時才採用變更；報告會列出每一次試驗。',
+    'You choose the evaluation, models, training settings and augmentation below.':
+        '在下方自行選擇評估方式、模型、訓練設定與資料擴增。',
+    'Search budget': '搜尋預算',
+    'Standard (recommended)': '標準（建議）',
+    "How wide each stage's grid is and how many repetitions (new fold partitions) each stage uses. Small data automatically gets extra repetitions.":
+        '決定每個階段的搜尋範圍有多寬，以及使用幾次重複（每次都是新的分折）。資料量小時會自動增加重複次數。',
+    'Quick: 1 repetition while screening, 2 on the final partitions, small search grids. Good for a first look or a large dataset.':
+        '快速：篩選時重複 1 次、最後確認重複 2 次，搜尋範圍較小。適合初步了解或大型資料。',
+    'Standard: wider augmentation, patience, scaler/loss and hyperparameter grids; 3 repetitions on fresh final partitions. Recommended.':
+        '標準：較寬的資料擴增、耐心值、縮放／損失與超參數範圍；最後在全新分折上重複 3 次。建議使用。',
+    'Thorough: the widest grids, 5 final repetitions and a repeated nested Confirmation of the finalists. Takes several times longer.':
+        '完整：最寬的搜尋範圍、最後重複 5 次，並對決選者做重複的巢狀確認。耗時是標準的數倍。',
+    'Consider every installed model (recommended)': '考慮所有已安裝的模型（建議）',
+    'Start from every installed model; models that do not suit the data size or input structure are left out automatically. Untick to start only from the models ticked in box 2.':
+        '從所有已安裝的模型開始；不適合資料量或輸入結構的模型會自動排除。取消勾選則只從第 2 區勾選的模型開始。',
+    'Preview the plan': '預覽計畫',
+    'Folds: {folds}; repetitions (screen / refine / final): {repeats}': '分折數：{folds}；重複次數（篩選／精煉／最後）：{repeats}',
+    'Stage 1 · architecture: {models}': '階段 1 · 模型架構：{models}',
+    'Stage 2 · augmentation (best {keep}): original, {methods}': '階段 2 · 資料擴增（前 {keep} 名）：original、{methods}',
+    'Stage 3 · patience: {grid}': '階段 3 · 耐心值：{grid}',
+    'Stage 4 · scaler: {scalers}; loss: {losses}': '階段 4 · 縮放方式：{scalers}；損失函數：{losses}',
+    'Stage 5 · hyperparameters: {coarse} coarse + {fine} fine trials (best {keep})':
+        '階段 5 · 超參數：粗搜 {coarse} 組 + 細搜 {fine} 組（前 {keep} 名）',
+    'Stage 6 · final check of {count} finalist(s) on fresh fold partitions': '階段 6 · 在全新分折上最後確認 {count} 個決選者',
+    'Then: repeated nested Confirmation of the finalists': '接著：對決選者做重複的巢狀確認',
+    'Then: XAI of the winner and a re-test without the inputs it marks as removable':
+        '接著：對最佳模型做 XAI，並在拿掉可移除的輸入後重新測試',
+    'Left out: {items}': '已排除：{items}',
+    'About {fits:,} model fits in total.': '總共約 {fits:,} 次模型訓練。',
+    'Auto Digging always uses cross-validation and chooses the number of folds and repetitions from the number of rows or groups.':
+        'Auto Digging 一律使用交叉驗證，並依資料列數或群組數決定分折與重複次數。',
+    'Auto Digging plan: about {fits:,} model fits for {combos} combination(s).':
+        'Auto Digging 計畫：{combos} 個組合，約 {fits:,} 次模型訓練。',
+    'Auto Digging sizes the search from the data. Press “Preview the plan” to see the stages and the approximate number of model fits.':
+        'Auto Digging 會依資料決定搜尋規模。按「預覽計畫」可查看各階段與大約的模型訓練次數。',
+    'Explain the best model of each target (XAI)': '解釋每個目標的最佳模型（XAI）',
+    "After the run, the report's rank-1 model of every target is explained: permutation importance with confidence intervals, SHAP values, ALE and partial-dependence curves, and a correlation map of the inputs. Each input gets a verdict: keep, redundant (a correlated partner carries the same information) or a candidate for removal.":
+        '執行結束後，解釋報告中每個目標排名第 1 的模型：含信賴區間的置換重要性、SHAP 值、ALE 與部分相依曲線，以及輸入之間的相關圖。每個輸入都會得到判定：保留、冗餘（有高度相關的輸入帶有相同資訊），或可考慮移除。',
+    'Also retrain without each input (drop-column test)': '另外逐一拿掉每個輸入重新訓練（drop-column 測試）',
+    'Retrains the model once per input with that input removed, on identical folds. The most direct test of whether an input can be dropped; costs one extra cross-validation per input (skipped above 30 inputs).':
+        '每個輸入各拿掉一次，在相同分折上重新訓練。這是判斷輸入能否移除最直接的檢驗；每個輸入多花一次交叉驗證（超過 30 個輸入時略過）。',
+    'Writing the report (tables, figures and statistics)…': '正在撰寫報告（表格、圖表與統計）…',
 }

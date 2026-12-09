@@ -309,6 +309,8 @@ class EvaluationConfig:
     feature_mask_probability: float = 0.05
     foma_alpha: float = 2.0
     foma_k: int = 1
+    run_xai: bool = False
+    xai_drop_column: bool = True
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.test_size <= 0.50:
