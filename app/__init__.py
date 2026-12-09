@@ -11,7 +11,7 @@ from __future__ import annotations
 
 __all__ = ["launch"]
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 def launch(argv=None) -> int:
