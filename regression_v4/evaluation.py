@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -51,10 +51,23 @@ class EvaluationResult:
     loss_id: str = "native"
     scaler_id: str = "standard"
     augmentation_id: str = "original"
+    model_parameters: Mapping[str, Any] = field(default_factory=dict)
+    patience: int | None = None
 
     @property
     def target_task_key(self) -> str:
         return self.experiment.target_task.key
+
+    @property
+    def cv_nmae(self) -> float:
+        """Mean of the per-fold macro NMAE: the ranking statistic.
+
+        Each (repetition, fold) evaluation is one replicate, so ranking,
+        error bars and the paired statistical tests all use the same numbers.
+        """
+
+        values = [fold.metrics.nmae for fold in self.folds if np.isfinite(fold.metrics.nmae)]
+        return float(np.mean(values)) if values else float(self.metrics.nmae)
 
     @property
     def trained_epochs(self) -> tuple[int, ...]:
@@ -250,6 +263,58 @@ def training_options(
     }
 
 
+NEURAL_OPTION_PARAMETERS = ("learning_rate", "model_multiplier")
+
+
+def route_model_parameters(
+    model_id: str,
+    options: dict[str, Any],
+    parameters: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Move training-loop settings out of a tuned parameter set.
+
+    Learning rate and width multiplier of the PyTorch adapters are training
+    options rather than estimator parameters; everything else is passed to the
+    estimator unchanged.
+    """
+
+    from .models import NEURAL_MODEL_IDS
+
+    routed = dict(options)
+    remaining = dict(parameters or {})
+    if model_id in NEURAL_MODEL_IDS:
+        for name in NEURAL_OPTION_PARAMETERS:
+            if name in remaining:
+                routed[name] = remaining.pop(name)
+    if "patience" in remaining:
+        routed["patience"] = int(remaining.pop("patience"))
+    return routed, remaining
+
+
+def describe_configuration(
+    model_id: str,
+    loss_id: str,
+    scaler_id: str,
+    augmentation_id: str,
+    config: EvaluationConfig,
+    model_parameters: Mapping[str, Any] | None = None,
+) -> str:
+    from .models import NEURAL_MODEL_IDS
+
+    text = (
+        f"{model_configuration(model_id)}; loss={loss_id}; scaler={scaler_id}; "
+        f"augmentation={augmentation_id}; repetitions={config.repetitions}; "
+        f"model_size={config.model_size_mode}"
+    )
+    if model_id in NEURAL_MODEL_IDS:
+        patience = (model_parameters or {}).get("patience", config.patience)
+        text += f"; epochs<={config.epochs}; patience={patience}"
+    if model_parameters:
+        shown = ", ".join(f"{key}={value}" for key, value in sorted(model_parameters.items()))
+        text += f"; tuned: {shown}"
+    return text
+
+
 def _ensure_prediction_matrix(prediction: np.ndarray, n_outputs: int) -> np.ndarray:
     output = np.asarray(prediction, dtype=float)
     if output.ndim == 1:
@@ -272,8 +337,20 @@ def evaluate_screening(
     progress_offset: int = 0,
     progress_total: int | None = None,
     config: EvaluationConfig | None = None,
+    model_parameters: Mapping[str, Any] | None = None,
+    augmentation_override: tuple[str, tuple[str, ...]] | None = None,
 ) -> tuple[EvaluationResult, ...]:
-    """Evaluate core models with fold-local X/y scaling and OOF predictions."""
+    """Evaluate core models with fold-local X/y scaling and OOF predictions.
+
+    ``augmentation_override`` evaluates exactly one augmentation variant
+    instead of the variants implied by the configuration.
+
+    Repetition ``r`` uses its own random fold partition (seed + r - 1), so
+    repetitions are a repeated k-fold design: they capture the variability of
+    the split as well as of the model's random start.  Repetition 1 keeps the
+    partition of a single-repetition run.  Every configuration of one call
+    shares the same partitions, which is what makes paired tests valid.
+    """
 
     features = np.asarray(X, dtype=float)
     targets = np.asarray(y, dtype=float)
@@ -286,16 +363,28 @@ def evaluate_screening(
     effective = config or EvaluationConfig(selected_losses=("mse",), augmentation_policy="original_only")
     target_names = experiment.output_columns
     capability_names = {item.model_id: item.display_name for item in model_registry()}
-    split_plan = tuple(cross_validation_splits(identity, folds, random_seed))
-    total = progress_total or evaluation_run_count(model_ids, effective, len(split_plan), experiment)
+    split_plans = {
+        repetition: tuple(cross_validation_splits(identity, folds, random_seed + repetition - 1))
+        for repetition in range(1, effective.repetitions + 1)
+    }
+    split_count = len(split_plans[1])
+    specifications = tuple(_configuration_specs(model_ids, effective, experiment))
+    if augmentation_override is not None:
+        override_id, override_methods = augmentation_override
+        specifications = tuple(
+            dict.fromkeys(
+                (model_id, scaler_id, loss_id, override_id, tuple(override_methods))
+                for model_id, scaler_id, loss_id, _augmentation_id, _methods in specifications
+            )
+        )
+    total = progress_total or len(specifications) * effective.repetitions * split_count
     results: list[EvaluationResult] = []
 
     current = progress_offset
-    for model_id, scaler_id, loss_id, augmentation_id, augmentation_methods in _configuration_specs(
-        model_ids, effective, experiment
-    ):
+    for model_id, scaler_id, loss_id, augmentation_id, augmentation_methods in specifications:
         predictions: list[FoldPrediction] = []
         for repetition in range(1, effective.repetitions + 1):
+            split_plan = split_plans[repetition]
             for fold_index, split in enumerate(split_plan, start=1):
                 assert_no_group_leakage(split, identity)
                 current += 1
@@ -317,11 +406,17 @@ def evaluate_screening(
                 X_train, y_train = _augment_scaled_training(
                     X_train, y_train, augmentation_methods, experiment, effective, seed
                 )
+                options, estimator_parameters = route_model_parameters(
+                    model_id,
+                    training_options(effective, experiment, loss_id, len(split.train)),
+                    model_parameters,
+                )
                 model = create_model(
                     model_id,
                     seed,
                     targets.shape[1],
-                    training_options(effective, experiment, loss_id, len(split.train)),
+                    options,
+                    estimator_parameters,
                 )
                 fit_y = y_train.ravel() if targets.shape[1] == 1 else y_train
                 model.fit(X_train, fit_y)
@@ -351,13 +446,27 @@ def evaluate_screening(
                 folds=tuple(predictions),
                 metrics=calculate_regression_metrics(all_truth, all_prediction, target_names),
                 evidence_label="Out-of-fold",
-                configuration=f"{model_configuration(model_id)}; loss={loss_id}; scaler={scaler_id}; augmentation={augmentation_id}; repetitions={effective.repetitions}; model_size={effective.model_size_mode}",
+                configuration=describe_configuration(
+                    model_id, loss_id, scaler_id, augmentation_id, effective, model_parameters
+                ),
                 loss_id=loss_id,
                 scaler_id=scaler_id,
                 augmentation_id=augmentation_id,
+                model_parameters=dict(model_parameters or {}),
+                patience=_effective_patience(model_id, effective, model_parameters),
             )
         )
     return tuple(results)
+
+
+def _effective_patience(
+    model_id: str, config: EvaluationConfig, model_parameters: Mapping[str, Any] | None
+) -> int | None:
+    from .models import NEURAL_MODEL_IDS
+
+    if model_id not in NEURAL_MODEL_IDS:
+        return None
+    return int((model_parameters or {}).get("patience", config.patience))
 
 
 def evaluate_holdout(
@@ -454,10 +563,12 @@ def evaluate_holdout(
                 tuple(predictions),
                 metrics,
                 "Holdout test",
-                f"{model_configuration(model_id)}; loss={loss_id}; scaler={scaler_id}; augmentation={augmentation_id}; repetitions={effective.repetitions}; model_size={effective.model_size_mode}",
+                describe_configuration(model_id, loss_id, scaler_id, augmentation_id, effective),
                 loss_id,
                 scaler_id,
                 augmentation_id,
+                {},
+                _effective_patience(model_id, effective, None),
             )
         )
     return tuple(results)
@@ -654,12 +765,17 @@ def fit_final_models(
             scaled_X, scaled_y = _augment_scaled_training(
                 scaled_X, scaled_y, augmentation_methods, experiment, effective, seed
             )
+            options, estimator_parameters = route_model_parameters(
+                model_id,
+                training_options(effective, experiment, loss_id, len(features)),
+                model_parameters,
+            )
             model = create_model(
                 model_id,
                 seed,
                 targets.shape[1],
-                training_options(effective, experiment, loss_id, len(features)),
-                dict(model_parameters or {}),
+                options,
+                estimator_parameters,
             )
             model.fit(scaled_X, scaled_y.ravel() if targets.shape[1] == 1 else scaled_y)
             bundles.append(
@@ -680,6 +796,52 @@ def fit_final_models(
                 )
             )
     return tuple(bundles)
+
+
+def augmentation_methods_from_id(augmentation_id: str) -> tuple[str, ...]:
+    if augmentation_id == "original":
+        return ()
+    if augmentation_id.startswith("combined:"):
+        return tuple(item for item in augmentation_id.removeprefix("combined:").split("+") if item)
+    return (augmentation_id,)
+
+
+def fit_configuration(
+    experiment: ExperimentRecord,
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    model_id: str,
+    scaler_id: str,
+    loss_id: str,
+    augmentation_id: str,
+    config: EvaluationConfig,
+    model_parameters: Mapping[str, Any] | None = None,
+    random_seed: int = 42,
+) -> FittedModelBundle:
+    """Fit exactly one configuration (used by XAI and Auto Digging)."""
+
+    single = replace(
+        config,
+        repetitions=1,
+        selected_scalers=(scaler_id,),
+        selected_losses=((loss_id,) if loss_id not in {"native", ""} else ("mse",)),
+        augmentation_policy="original_only",
+        selected_augmentations=(),
+    )
+    bundles = fit_final_models(
+        experiment,
+        X,
+        y,
+        (model_id,),
+        random_seed=random_seed,
+        config=single,
+        model_parameters=model_parameters,
+        augmentation_override=(augmentation_id, augmentation_methods_from_id(augmentation_id)),
+    )
+    if len(bundles) != 1:
+        raise RuntimeError("fit_configuration expected exactly one bundle")
+    return bundles[0]
 
 
 MODEL_KEEP_LIMIT = 3
@@ -808,15 +970,22 @@ def save_fitted_models(
     return tuple(paths)
 
 
+def ranking_key(result: EvaluationResult) -> tuple[float, float, float, str, str]:
+    """The single ordering used by every table, figure and retention rule."""
+
+    return (
+        result.cv_nmae,
+        result.metrics.nmae,
+        result.metrics.mae,
+        result.model_name,
+        result.configuration,
+    )
+
+
 def rank_within_target_tasks(results: Sequence[EvaluationResult]) -> dict[str, tuple[EvaluationResult, ...]]:
-    """Rank by macro NMAE only within an identical output-column task."""
+    """Rank by mean fold macro NMAE only within an identical output-column task."""
 
     grouped: dict[str, list[EvaluationResult]] = {}
     for result in results:
         grouped.setdefault(result.target_task_key, []).append(result)
-    return {
-        task: tuple(
-            sorted(rows, key=lambda row: (row.metrics.nmae, row.metrics.mae, row.metrics.rmse, row.model_name))
-        )
-        for task, rows in grouped.items()
-    }
+    return {task: tuple(sorted(rows, key=ranking_key)) for task, rows in grouped.items()}

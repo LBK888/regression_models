@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""The single window that hosts training, the model library and inference.
+"""The single window that hosts training, the model library, inference and edge deployment.
 
-The four tabs are one workflow read left to right: train models, decide which
-of them are worth keeping visible, predict one sample, then predict and
-validate a whole table. The library tab is the hinge — it is the only place
-that decides which models the two inference tabs can see.
+The tabs are one workflow read left to right: train models, decide which of
+them are worth keeping visible, predict one sample, predict and validate a
+whole table, then shrink a model for a microcontroller, phone or PC. The
+library tab is the hinge — it decides which models the inference tabs can
+see, and lists the trained models the edge tab can start from.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from regression_core import DEVICE, EXECUTION_MODE_LABEL
 from regression_v4.ui import TrainingPage
 
 from .batch_page import BatchPage
+from .edge_page import EdgePage
 from .inference_page import InferencePage
 from .library_page import LibraryPage
 from startup_checks import GpuReport, WorkspaceReport
@@ -52,12 +54,14 @@ class MainWindow(QMainWindow):
         self.library_page = LibraryPage()
         self.inference_page = InferencePage()
         self.batch_page = BatchPage()
+        self.edge_page = EdgePage()
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self.training_page, "")
         self.tabs.addTab(self.library_page, "")
         self.tabs.addTab(self.inference_page, "")
         self.tabs.addTab(self.batch_page, "")
+        self.tabs.addTab(self.edge_page, "")
         self.setCentralWidget(self.tabs)
 
         status = QStatusBar()
@@ -81,6 +85,7 @@ class MainWindow(QMainWindow):
         self.retranslate()
 
         self.training_page.run_completed.connect(self._on_run_completed)
+        self.edge_page.run_completed.connect(self._on_edge_completed)
         self.library_page.library_changed.connect(self._publish_models)
         self._publish_models()
 
@@ -96,6 +101,7 @@ class MainWindow(QMainWindow):
         self.tabs.setTabText(1, tr("② Model library"))
         self.tabs.setTabText(2, tr("③ Single-sample inference"))
         self.tabs.setTabText(3, tr("④ Batch inference and validation"))
+        self.tabs.setTabText(4, tr("⑤ Edge deployment"))
         self.language_caption.setText(tr("Language"))
         device = tr("Compute device: {device}", device=DEVICE.type.upper())
         if DEVICE.type == "cuda":
@@ -106,8 +112,10 @@ class MainWindow(QMainWindow):
         language = self.language_combo.itemData(index)
         if not language or language == i18n.current_language():
             return
-        if self.training_page.has_running_worker() or (
-            self.batch_page.worker is not None and self.batch_page.worker.isRunning()
+        if (
+            self.training_page.has_running_worker()
+            or (self.batch_page.worker is not None and self.batch_page.worker.isRunning())
+            or self.edge_page.is_running()
         ):
             QMessageBox.warning(
                 self,
@@ -131,6 +139,7 @@ class MainWindow(QMainWindow):
         self.library_page.retranslate()
         self.inference_page.retranslate()
         self.batch_page.retranslate()
+        self.edge_page.retranslate()
         self.tabs.setCurrentIndex(previous)
         self.statusBar().showMessage(
             tr("Interface language: {name}", name=i18n.language_name(language)), 5000
@@ -146,10 +155,20 @@ class MainWindow(QMainWindow):
         )
         self.library_page.refresh()
 
+    def _on_edge_completed(self, run_folder: str) -> None:
+        """An edge run saved the recommended small model as a bundle; list it."""
+
+        self.statusBar().showMessage(
+            tr("Edge deployment finished: {path} — refreshing the model library…", path=run_folder),
+            8000,
+        )
+        self.library_page.refresh()
+
     def _publish_models(self) -> None:
         entries = self.library_page.usable_entries()
         self.inference_page.set_entries(entries)
         self.batch_page.set_entries(entries)
+        self.edge_page.set_entries(self.library_page.edge_candidates())
         self.statusBar().showMessage(
             tr("Models available for inference: {count}", count=len(entries)), 5000
         )
@@ -163,12 +182,13 @@ class MainWindow(QMainWindow):
         offer_tabpfn_download(self, workspace)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self.training_page.can_close():
+        if not self.training_page.can_close() or not self.edge_page.can_close():
             event.ignore()
             return
         self.library_page.stop()
         self.inference_page.stop()
         self.batch_page.stop()
+        self.edge_page.stop()
         event.accept()
 
 

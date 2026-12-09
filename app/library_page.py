@@ -609,6 +609,21 @@ class LibraryPage(QWidget):
             key=lambda entry: (entry.run_label, entry.rank or 99, entry.display_name),
         )
 
+    def edge_candidates(self) -> list[ModelEntry]:
+        """Models trained by this program (not edge models themselves), for the edge tab.
+
+        Unlike the inference tabs this ignores the inference tick: a model can be
+        worth shrinking without being shown for inference.
+        """
+
+        return sorted(
+            (
+                entry for entry in self.entries.values()
+                if entry.compatible and entry.kind == "v4_bundle" and not str(entry.model_id).startswith("edge_")
+            ),
+            key=lambda entry: (entry.run_label, entry.rank or 99, entry.display_name),
+        )
+
     def entry(self, entry_id: str) -> ModelEntry | None:
         return self.entries.get(entry_id)
 

@@ -1075,8 +1075,8 @@ MESSAGES = {
     "How inputs and targets are rescaled, learned from the training part of each fold only. Every ticked option is compared as its own configuration.":
         "輸入與目標的縮放方式，只從每一折的訓練部分學得。每個勾選的選項都會作為獨立設定比較。",
     "Repeat each model": "每個模型重複",
-    "Trains every configuration again with a different random start and pools the predictions. Reduces luck for random models; multiplies the run time.":
-        "以不同的隨機起點重新訓練每個設定並合併預測。可降低隨機模型的運氣成分，但執行時間會成倍增加。",
+    "Repeats the whole cross-validation with a new random fold assignment and a new random start. More repeats give more paired scores, so the report's confidence intervals narrow and real differences become detectable. Multiplies the run time.":
+        "以新的隨機分折與新的隨機起點重做整個交叉驗證。重複越多，成對的分數越多，報告中的信賴區間越窄，真正的差異才看得出來。執行時間會成倍增加。",
     "5 · Synthetic training rows (optional)": "5 · 合成訓練資料（資料擴增，選用）",
     "Mode": "模式",
     "Off — train on real rows only": "關閉——只用真實資料訓練",
@@ -1174,4 +1174,190 @@ MESSAGES = {
     "TabPFN weights ready": "TabPFN 權重已就緒",
     "Download": "下載",
     "Not now": "暫不下載",
+    # --- Auto Digging and XAI
+    '0 · How to choose the settings': '0 · 如何決定設定',
+    'Manual: I pick the models and settings': '手動：由我挑選模型與設定',
+    'Auto Digging: plan and run the search for me': 'Auto Digging：由程式規劃並執行搜尋',
+    'Every ticked combination of model, scaler, loss and augmentation is compared.':
+        '所有勾選的模型、縮放方式、損失函數與資料擴增組合都會互相比較。',
+    'The program profiles the data, then searches in stages ordered by how much each setting usually matters, narrowing the candidates after every stage.':
+        '程式先分析資料特性，再依各設定通常的影響大小分階段搜尋，每個階段結束後縮小候選範圍。',
+    'Stages, in order of expected influence: 1 model architecture → 2 augmentation → 3 early-stopping patience → 4 scaler and loss → 5 hyperparameters (coarse, then fine) → 6 final check on fresh fold partitions. A stage keeps a change only if it lowers the error by at least 1 %; the report lists every trial.':
+        '依預期影響排序的階段：1 模型架構 → 2 資料擴增 → 3 提早停止的耐心值 → 4 縮放方式與損失函數 → 5 超參數（先粗後細）→ 6 在全新分折上做最後確認。每個階段只有在誤差至少降低 1 % 時才採用變更；報告會列出每一次試驗。',
+    'You choose the evaluation, models, training settings and augmentation below.':
+        '在下方自行選擇評估方式、模型、訓練設定與資料擴增。',
+    'Search budget': '搜尋預算',
+    'Standard (recommended)': '標準（建議）',
+    "How wide each stage's grid is and how many repetitions (new fold partitions) each stage uses. Small data automatically gets extra repetitions.":
+        '決定每個階段的搜尋範圍有多寬，以及使用幾次重複（每次都是新的分折）。資料量小時會自動增加重複次數。',
+    'Quick: 1 repetition while screening, 2 on the final partitions, small search grids. Good for a first look or a large dataset.':
+        '快速：篩選時重複 1 次、最後確認重複 2 次，搜尋範圍較小。適合初步了解或大型資料。',
+    'Standard: wider augmentation, patience, scaler/loss and hyperparameter grids; 3 repetitions on fresh final partitions. Recommended.':
+        '標準：較寬的資料擴增、耐心值、縮放／損失與超參數範圍；最後在全新分折上重複 3 次。建議使用。',
+    'Thorough: the widest grids, 5 final repetitions and a repeated nested Confirmation of the finalists. Takes several times longer.':
+        '完整：最寬的搜尋範圍、最後重複 5 次，並對決選者做重複的巢狀確認。耗時是標準的數倍。',
+    'Consider every installed model (recommended)': '考慮所有已安裝的模型（建議）',
+    'Start from every installed model; models that do not suit the data size or input structure are left out automatically. Untick to start only from the models ticked in box 2.':
+        '從所有已安裝的模型開始；不適合資料量或輸入結構的模型會自動排除。取消勾選則只從第 2 區勾選的模型開始。',
+    'Preview the plan': '預覽計畫',
+    'Folds: {folds}; repetitions (screen / refine / final): {repeats}': '分折數：{folds}；重複次數（篩選／精煉／最後）：{repeats}',
+    'Stage 1 · architecture: {models}': '階段 1 · 模型架構：{models}',
+    'Stage 2 · augmentation (best {keep}): original, {methods}': '階段 2 · 資料擴增（前 {keep} 名）：original、{methods}',
+    'Stage 3 · patience: {grid}': '階段 3 · 耐心值：{grid}',
+    'Stage 4 · scaler: {scalers}; loss: {losses}': '階段 4 · 縮放方式：{scalers}；損失函數：{losses}',
+    'Stage 5 · hyperparameters: {coarse} coarse + {fine} fine trials (best {keep})':
+        '階段 5 · 超參數：粗搜 {coarse} 組 + 細搜 {fine} 組（前 {keep} 名）',
+    'Stage 6 · final check of {count} finalist(s) on fresh fold partitions': '階段 6 · 在全新分折上最後確認 {count} 個決選者',
+    'Then: repeated nested Confirmation of the finalists': '接著：對決選者做重複的巢狀確認',
+    'Then: XAI of the winner and a re-test without the inputs it marks as removable':
+        '接著：對最佳模型做 XAI，並在拿掉可移除的輸入後重新測試',
+    'Left out: {items}': '已排除：{items}',
+    'About {fits:,} model fits in total.': '總共約 {fits:,} 次模型訓練。',
+    'Auto Digging always uses cross-validation and chooses the number of folds and repetitions from the number of rows or groups.':
+        'Auto Digging 一律使用交叉驗證，並依資料列數或群組數決定分折與重複次數。',
+    'Auto Digging plan: about {fits:,} model fits for {combos} combination(s).':
+        'Auto Digging 計畫：{combos} 個組合，約 {fits:,} 次模型訓練。',
+    'Auto Digging sizes the search from the data. Press “Preview the plan” to see the stages and the approximate number of model fits.':
+        'Auto Digging 會依資料決定搜尋規模。按「預覽計畫」可查看各階段與大約的模型訓練次數。',
+    'Explain the best model of each target (XAI)': '解釋每個目標的最佳模型（XAI）',
+    "After the run, the report's rank-1 model of every target is explained: permutation importance with confidence intervals, SHAP values, ALE and partial-dependence curves, and a correlation map of the inputs. Each input gets a verdict: keep, redundant (a correlated partner carries the same information) or a candidate for removal.":
+        '執行結束後，解釋報告中每個目標排名第 1 的模型：含信賴區間的置換重要性、SHAP 值、ALE 與部分相依曲線，以及輸入之間的相關圖。每個輸入都會得到判定：保留、冗餘（有高度相關的輸入帶有相同資訊），或可考慮移除。',
+    'Also retrain without each input (drop-column test)': '另外逐一拿掉每個輸入重新訓練（drop-column 測試）',
+    'Retrains the model once per input with that input removed, on identical folds. The most direct test of whether an input can be dropped; costs one extra cross-validation per input (skipped above 30 inputs).':
+        '每個輸入各拿掉一次，在相同分折上重新訓練。這是判斷輸入能否移除最直接的檢驗；每個輸入多花一次交叉驗證（超過 30 個輸入時略過）。',
+    'Writing the report (tables, figures and statistics)…': '正在撰寫報告（表格、圖表與統計）…',
+
+    # ------------------------------------------------------------------
+    # ⑤ 邊緣部署
+    # ------------------------------------------------------------------
+    "⑤ Edge deployment": "⑤ 邊緣部署",
+    "Edge deployment finished: {path} — refreshing the model library…":
+        "邊緣部署完成：{path}　正在更新模型庫…",
+    "no limit": "不限",
+    "1. Original model and its training data": "1. 原始模型與其訓練資料",
+    "Training data:": "訓練資料：",
+    "Choose…": "選擇…",
+    "Group ID column:": "群組 ID 欄位：",
+    "2. Target device": "2. 目標裝置",
+    "3. Smaller variants to try": "3. 要嘗試的小型變體",
+    "Distilled students (trained on the original model's answers):": "蒸餾學生模型（以原始模型的輸出為訓練目標）：",
+    "Also compress the original model directly when its form allows it": "原始模型的形式允許時，也直接壓縮原始模型",
+    "Linear models are exported exactly; Linear/BatchNorm/ReLU networks are folded into dense layers; random and extra-trees forests are exported tree by tree (and as smaller forests).":
+        "線性模型可精確匯出；Linear/BatchNorm/ReLU 網路會摺疊成全連接層；隨機森林與極端隨機樹會逐棵匯出（也會嘗試較小的森林）。",
+    "Number formats (quantization):": "數值格式（量化）：",
+    "Magnitude pruning of neural networks (share of weights removed):": "神經網路的幅值剪枝（移除權重的比例）：",
+    "Reset to the device's defaults": "還原為此裝置的預設",
+    "4. Evaluation": "4. 評估",
+    "Cross-validation folds:": "交叉驗證分折數：",
+    "Repeats:": "重複次數：",
+    "Non-inferiority margin:": "非劣性界限：",
+    "Random seed:": "隨機種子：",
+    "Every variant is rebuilt inside each fold from an original model refitted on that fold, then scored on the held-out rows. A variant is non-inferior when its NMAE is credibly within the margin (a share of the original's NMAE) of the original's (corrected paired t-test, Holm-adjusted).":
+        "每個變體都在各分折內，由在該分折重新訓練的原始模型重新建立，再於保留資料上評分。若變體的 NMAE 可信地落在原始模型 NMAE 的界限內（界限為原始 NMAE 的一定比例；校正配對 t 檢定，Holm 調整），即判定為非劣。",
+    "5. Run and results": "5. 執行與結果",
+    "▶ Start edge deployment": "▶ 開始邊緣部署",
+    "Stop": "停止",
+    "Open the output folder": "開啟輸出資料夾",
+    "Open the PDF report": "開啟 PDF 報告",
+    "Export the selected variant": "匯出選取的變體",
+    "Export the selected row for the device chosen above": "依上方選擇的裝置匯出選取的那一列",
+    "Variants": "變體",
+    "Choose the model's training data": "選擇模型的訓練資料",
+    "(none: rows are independent)": "（無：各列彼此獨立）",
+    "Running…": "執行中…",
+    "The run failed; see the run log.": "執行失敗，請查看執行紀錄。",
+    "Edge deployment failed": "邊緣部署失敗",
+    "Variant": "變體",
+    "95% CI": "95% 信賴區間",
+    "Loss vs original": "相對原始模型的損失",
+    "Agreement R²": "與原始模型一致度 R²",
+    "Non-inferiority p (Holm)": "非劣性 p（Holm）",
+    "Non-inferior": "非劣",
+    "Flash": "Flash",
+    "Est. latency": "預估延遲",
+    "Fits the device": "符合裝置限制",
+    "Exported {variant} for {device} to {path}": "已將 {variant} 針對 {device} 匯出至 {path}",
+    "Export finished": "匯出完成",
+    "Exported to:\n{path}\n\nFiles: {count}. The README.md in that folder explains how to build and call the model on {device}.":
+        "已匯出至：\n{path}\n\n檔案數：{count}。該資料夾中的 README.md 說明如何在 {device} 上編譯與呼叫此模型。",
+    "Edge deployment in progress": "邊緣部署執行中",
+    "An edge deployment run is still in progress. Stop it and close?": "邊緣部署仍在執行中。要停止並關閉嗎？",
+    "Results appear here: accuracy loss, size and estimated speed of every variant, with the recommended one marked ★.":
+        "結果會顯示在這裡：每個變體的準確度損失、大小與預估速度，推薦的變體以 ★ 標示。",
+    "(no model trained by this program in the library yet)": "（模型庫中還沒有本程式訓練的模型）",
+    "Train a model on tab ① first; edge deployment starts from a saved model.": "請先在分頁 ① 訓練模型；邊緣部署從已儲存的模型開始。",
+    "NMAE recorded at training: {value}": "訓練時記錄的 NMAE：{value}",
+    "As recorded with the model: {column}": "沿用模型記錄的欄位：{column}",
+    "Not recorded with this model: choose the file it was trained on": "此模型未記錄訓練資料：請選擇它訓練時使用的檔案",
+    "Not found: {path}": "找不到：{path}",
+    "Training data needed": "需要訓練資料",
+    "Choose the data file the original model was trained on.": "請選擇原始模型訓練時使用的資料檔。",
+    "Nothing to try": "沒有可嘗試的變體",
+    "Tick at least one number format.": "請至少勾選一種數值格式。",
+    "Tick at least one student, or direct compression of the original model.": "請至少勾選一種學生模型，或勾選直接壓縮原始模型。",
+    "Stopping at the next safe point…": "將在下一個安全點停止…",
+    "Exported to: {path}": "已匯出至：{path}",
+    "Choose a variant": "請選擇變體",
+    "Select a smaller variant in the table; the original model is not exported.": "請在表格中選擇一個小型變體；原始模型不會被匯出。",
+    "Larger than the device budget": "超出裝置預算",
+    "{variant} needs {flash} of flash and {ram} of RAM; the budget for {device} is {budget_flash} and {budget_ram}. Export anyway?":
+        "{variant} 需要 {flash} 的 Flash 與 {ram} 的 RAM；{device} 的預算為 {budget_flash} 與 {budget_ram}。仍要匯出嗎？",
+    "Edge deployment cancelled.": "邊緣部署已取消。",
+    "Export formats: {formats}": "匯出格式：{formats}",
+    "Invalid settings": "設定無效",
+    "yes": "是",
+    "no": "否",
+    "Export failed": "匯出失敗",
+    "Budget for the model: {flash} flash, {ram} RAM": "模型可用預算：Flash {flash}、RAM {ram}",
+    "★ Recommended for {device}: {variant}": "★ 推薦給 {device}：{variant}",
+    "Xtensa LX6/LX7, 240 MHz, single-precision FPU, 520 KB SRAM": "Xtensa LX6/LX7，240 MHz，單精度 FPU，520 KB SRAM",
+    "Cortex-M4F, ~64 MHz, single-precision FPU, 256 KB SRAM": "Cortex-M4F，約 64 MHz，單精度 FPU，256 KB SRAM",
+    "8-bit AVR, 16 MHz, no FPU, 32 KB flash, 2 KB SRAM": "8 位元 AVR，16 MHz，無 FPU，32 KB Flash，2 KB SRAM",
+    "Cortex-A72/A76, 1.5–2.4 GHz, NEON, 1–8 GB RAM": "Cortex-A72/A76，1.5–2.4 GHz，NEON，1–8 GB RAM",
+    "ARMv8 big core, ~2.4 GHz": "ARMv8 大核心，約 2.4 GHz",
+    "x86-64 / Apple silicon, ~3.5 GHz": "x86-64 / Apple silicon，約 3.5 GHz",
+    "Builds with the Arduino-ESP32 core or ESP-IDF; const arrays stay in flash (.rodata).":
+        "可用 Arduino-ESP32 core 或 ESP-IDF 編譯；const 陣列會留在 Flash（.rodata）。",
+    "Compile with -O2; keep the model call out of interrupt handlers.": "以 -O2 編譯；不要在中斷處理常式中呼叫模型。",
+    "ESP32-S3 can accelerate int8 dot products further with Espressif's ESP-NN library.":
+        "ESP32-S3 可再用 Espressif 的 ESP-NN 函式庫加速 int8 內積。",
+    "Builds with Arduino (mbed / STM32duino cores), STM32CubeIDE, Zephyr or plain arm-none-eabi-gcc.":
+        "可用 Arduino（mbed / STM32duino core）、STM32CubeIDE、Zephyr 或 arm-none-eabi-gcc 編譯。",
+    "Compile with -O2 -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard.": "以 -O2 -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard 編譯。",
+    "int8 layers map onto CMSIS-NN style SMLAD multiply-accumulates.": "int8 層對應到 CMSIS-NN 風格的 SMLAD 乘加運算。",
+    "Weights are stored with PROGMEM and read with pgm_read_*, so they use flash, not the 2 KB of SRAM.":
+        "權重以 PROGMEM 儲存並用 pgm_read_* 讀取，因此佔用 Flash，而不是僅有 2 KB 的 SRAM。",
+    "There is no FPU: integer models are far faster than float32 here.": "沒有 FPU：在此裝置上整數模型遠比 float32 快。",
+    "Leave at least half of the SRAM for the sketch's own variables and stack.": "請至少保留一半的 SRAM 給 sketch 自己的變數與堆疊。",
+    "The numpy runtime needs only `pip install numpy`; no PyTorch or scikit-learn.": "numpy 執行環境只需 `pip install numpy`，不需要 PyTorch 或 scikit-learn。",
+    "For lowest latency compile the C version: gcc -O3 -mcpu=native -o edge_test main.c -lm.":
+        "若要最低延遲，請編譯 C 版本：gcc -O3 -mcpu=native -o edge_test main.c -lm。",
+    "The original model also runs here with the full Python stack, at much higher cost.": "原始模型也能在此以完整 Python 環境執行，但成本高得多。",
+    "Android: add edge_model.h to the NDK/CMake target and call edge_predict through JNI.":
+        "Android：把 edge_model.h 加入 NDK/CMake 目標，透過 JNI 呼叫 edge_predict。",
+    "iOS: add edge_model.h to the Xcode target and expose it through the bridging header.":
+        "iOS：把 edge_model.h 加入 Xcode 目標，透過 bridging header 公開。",
+    "edge_model.json carries the same weights for a pure Kotlin/Swift/JavaScript port.":
+        "edge_model.json 含有相同的權重，可用於純 Kotlin/Swift/JavaScript 移植。",
+    "The saved .joblib bundle runs in this program's model library and inference tabs.":
+        "儲存的 .joblib 套件可在本程式的模型庫與推論分頁中執行。",
+    "edge_predict.py runs anywhere numpy does; the C header builds with gcc, clang or MSVC.":
+        "edge_predict.py 可在任何有 numpy 的環境執行；C 標頭檔可用 gcc、clang 或 MSVC 編譯。",
+    "Linear": "線性",
+    "MLP 8": "MLP 8",
+    "MLP 16-8": "MLP 16-8",
+    "MLP 32-16": "MLP 32-16",
+    "Decision tree d4": "決策樹 d4",
+    "Decision tree d6": "決策樹 d6",
+    "Boosted trees 30×d3": "梯度提升樹 30×d3",
+    "float32 (no quantization)": "float32（不量化）",
+    "float16 weights": "float16 權重",
+    "integer (int8 weights, int16 trees)": "整數（int8 權重、int16 樹）",
+    "It is the smallest variant that fits the device and is non-inferior to the original model (Holm-adjusted p = {p} for a loss below the margin).":
+        "這是符合裝置限制、且對原始模型非劣的最小變體（損失低於界限的 Holm 調整 p = {p}）。",
+    "No variant met the non-inferiority margin, so the most accurate variant that fits the device is recommended; expect about {loss} NMAE relative to the original.":
+        "沒有變體通過非劣性界限，因此推薦符合裝置限制中最準確的變體；預期 NMAE 相對原始模型約變化 {loss}。",
+    "The original model itself also runs on this device.": "原始模型本身也能在此裝置上執行。",
+    "No variant fits the device budget; the smallest one is shown, but it will not fit as is.":
+        "沒有變體符合裝置預算；顯示的是最小的變體，但它無法直接放入此裝置。",
 }
